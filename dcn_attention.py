@@ -13,7 +13,7 @@ import torch
 from torch import nn
 from torch.utils.data import Subset
 
-from dcn_compare import BATCH_SIZE, EPOCHS, ROUND, Ranker, attach_model, prepare_validation, train_epoch
+from dcn_compare import BATCH_SIZE, EPOCHS, ROUND, Ranker, attach_model, prepare_validation, read_epoch, train_epoch
 from evaluation import attach_scores, ndcg, zscore
 from local_hypotheses import CONFIRM, EARLY, metrics, report
 from training_queue import ROOT, atomic_text, keep_awake, note
@@ -61,14 +61,33 @@ def train(args):
     if abs(ndcg(control.filter(late))["ndcg"] - BASELINE) > 1e-8:
         raise ValueError("Did not reproduce the 0.377325 DCN blend")
     reference = [ndcg(control.filter(mask))["ndcg"] for mask in (EARLY, CONFIRM)]
-    early = frame.filter(~late)
+    reference = list(map(float, reference))
     note(f"Verified DCN blend control: {BASELINE:.9f}")
+    torch.manual_seed(SEED)
+    model = AttentionRanker().cuda()
+    torch.cuda.reset_peak_memory_stats()
+    final_epoch = args.folder/f"epoch-{EPOCHS}.pt"
+    if final_epoch.is_file():
+        saved = read_epoch(final_epoch)
+        trials, times = saved["trials"], saved["times"]
+        if len(trials) != EPOCHS*len(SHARES) or len(times) != EPOCHS:
+            raise ValueError("The final checkpoint does not contain all completed epochs")
+        selection = pl.read_parquet(args.previous/"train-feeds.parquet")
+        original = json.loads((args.previous/"report.json").read_text(encoding="utf-8"))
+        stats_feeds = original["past_stats_feeds"]
+        train_peak = saved.get("training_peak_cuda_mib")
+        note(f"Recovered {EPOCHS} completed epochs; evaluating selected checkpoint only")
+    else:
+        trials, times, selection, stats_feeds = fit_model(args, neural, model, val, frame.filter(~late), reference)
+        train_peak = torch.cuda.max_memory_allocated()/2**20
+    evaluate(args, neural, model, val, frame, control, reference, trials, times, selection, stats_feeds, train_peak)
+
+
+def fit_model(args, neural, model, val, early, reference):
     fit, selection, stats_feeds = adaptation_data(args, neural, args.previous/"train-feeds.parquet")
     early_indices = np.flatnonzero(val.feeds["timestamp"].to_numpy() < LATE_SPLIT).tolist()
     batches = neural.loader(fit, BATCH_SIZE, shuffle=True, prefetch=True)
     early_batches = neural.loader(Subset(val, early_indices), BATCH_SIZE, prefetch=True)
-    torch.manual_seed(SEED)
-    model = AttentionRanker().cuda()
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS*len(batches))
     torch.cuda.reset_peak_memory_stats()
@@ -77,7 +96,7 @@ def train(args):
         path = args.folder/f"epoch-{epoch}.pt"
         fit.feeds.rng = np.random.default_rng(SEED+epoch)
         if path.is_file():
-            state = torch.load(path, map_location="cpu", weights_only=True)
+            state = read_epoch(path)
             model.load_state_dict(state["state_dict"])
             optimizer.load_state_dict(state["optimizer"])
             scheduler.load_state_dict(state["schedule"])
@@ -99,13 +118,18 @@ def train(args):
         tmp = path.with_suffix(".tmp")
         torch.save(dict(state_dict=model.state_dict(), optimizer=optimizer.state_dict(),
                         schedule=scheduler.state_dict(), rng_cpu=torch.get_rng_state(),
-                        rng_cuda=torch.cuda.get_rng_state(), trials=trials, times=times), tmp)
+                        rng_cuda=torch.cuda.get_rng_state(), trials=trials, times=times,
+                        training_peak_cuda_mib=torch.cuda.max_memory_allocated()/2**20), tmp)
         tmp.replace(path)
+    return trials, times, selection, stats_feeds
 
+
+def evaluate(args, neural, model, val, frame, control, reference, trials, times, selection, stats_feeds, train_peak):
+    late = pl.col("timestamp") >= LATE_SPLIT
     selected = max(trials, key=lambda row: row["min_gain"])
     challenger = max((row for row in trials if row["share"]), key=lambda row: row["min_gain"])
     atomic_text(args.folder/"selection.json", json.dumps(dict(selected=selected, challenger=challenger), indent=2))
-    state = torch.load(args.folder/f"epoch-{challenger['epoch']}.pt", map_location="cpu", weights_only=True)
+    state = read_epoch(args.folder/f"epoch-{challenger['epoch']}.pt")
     model.load_state_dict(state["state_dict"])
     predictions = neural.scores(model, neural.loader(val, BATCH_SIZE, prefetch=True), "cuda")
     write_scores(predictions, args.folder/"val_predictions.parquet")
@@ -132,7 +156,7 @@ def train(args):
            holdout_feeds=users.height, holdout_paired_bootstrap=paired_interval(attention-plain, users["user_id"].to_numpy()),
            parameters=sum(p.numel() for p in model.parameters()), stats_feeds=stats_feeds, epoch_seconds=times,
            train_timestamps=[selection["timestamp"].min(), selection["timestamp"].max()],
-           peak_cuda_mib=torch.cuda.max_memory_allocated()/2**20)
+           peak_cuda_mib=train_peak, observed_cuda_mib=torch.cuda.max_memory_allocated()/2**20)
 
 
 def queue(args):
