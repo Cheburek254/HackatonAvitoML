@@ -56,7 +56,7 @@ def ndcg_loss2pp(scores, target, padding, mu=LAMBDA_MU):
     return (pair_loss.masked_fill(~pairs, 0).sum(dim=(1, 2)) / pairs.sum(dim=(1, 2)).clamp_min(1)).mean()
 
 
-def neural_ndcg(scores, target, padding, temperature=TEMPERATURE):
+def neural_ndcg(scores, target, padding, temperature=TEMPERATURE, steps=SINKHORN_STEPS, transposed=False):
     """Masked deterministic NeuralSort with a fixed number of Sinkhorn updates."""
     valid = ~padding
     size = scores.shape[1]
@@ -71,7 +71,7 @@ def neural_ndcg(scores, target, padding, temperature=TEMPERATURE):
     logits = (slope[..., None]*scores[:, None, :] - penalties[:, None, :])/temperature
     logits = logits.masked_fill(~valid_square, -1e9)
     soft_ranks = (logits.softmax(dim=2) + 1e-8)*valid_square
-    for _ in range(SINKHORN_STEPS):
+    for _ in range(steps):
         columns = soft_ranks.sum(1, keepdim=True).clamp_min(1e-8).masked_fill(~valid[:, None, :], 1)
         soft_ranks = soft_ranks/columns
         rows = soft_ranks.sum(2, keepdim=True).clamp_min(1e-8).masked_fill(~valid_ranks[..., None], 1)
@@ -79,7 +79,10 @@ def neural_ndcg(scores, target, padding, temperature=TEMPERATURE):
     gains = (2.**target - 1).masked_fill(padding, 0)
     discounts = (ranks + 2).float().log2().reciprocal()
     ideal = (gains.sort(descending=True).values*discounts).sum(dim=1)
-    dcg = ((soft_ranks*gains[:, None, :]).sum(dim=2)*discounts).sum(dim=1)
+    if transposed:
+        dcg = ((soft_ranks.transpose(1, 2)*discounts).sum(dim=2)*gains).sum(dim=1)
+    else:
+        dcg = ((soft_ranks*gains[:, None, :]).sum(dim=2)*discounts).sum(dim=1)
     nonempty = ideal > 0
     return ((1 - dcg/ideal.clamp_min(1e-8))*nonempty).sum()/nonempty.sum().clamp_min(1)
 
@@ -156,8 +159,10 @@ def mixed_datasets(args, neural):
     return datasets, details
 
 
-def fit_new(args, neural):
-    loss = {"neural-ndcg": neural_ndcg, SOFTMAX: softmax_ce, LAMBDA: ndcg_loss2pp}.get(args.stage)
+def fit_new(args, neural, *, loss=None, epochs=ADAPT_EPOCHS, prepare=None, settings=None):
+    custom_loss = loss is not None
+    if loss is None:
+        loss = {"neural-ndcg": neural_ndcg, SOFTMAX: softmax_ce, LAMBDA: ndcg_loss2pp}.get(args.stage)
     if loss is not None:
         fit, selection, stats_feeds = adaptation_data(args, neural, args.previous/"train-feeds.parquet")
         datasets = [fit]
@@ -168,7 +173,7 @@ def fit_new(args, neural):
         datasets, details = mixed_datasets(args, neural)
     fit = datasets[0] if loss is not None else ConcatDataset(datasets)
     val = validate(neural, args)
-    batches = neural.loader(fit, 16, shuffle=True, prefetch=True)
+    batches = neural.loader(prepare(fit) if prepare else fit, 16, shuffle=True, prefetch=True)
     model = neural.Ranker(VARIANT).cuda()
     original = args.reference/"valishinqa-gru-din-v4-300k/gru-din-v4/model.pt"
     source = torch.load(original, map_location="cpu", weights_only=True)
@@ -180,7 +185,7 @@ def fit_new(args, neural):
         neural.loss_for = lambda variant, scores, target, padding: loss(scores, target, padding)
     torch.cuda.reset_peak_memory_stats()
     times = []
-    for epoch in range(1, ADAPT_EPOCHS+1):
+    for epoch in range(1, epochs+1):
         for index, dataset in enumerate(datasets):
             dataset.feeds.rng = np.random.default_rng(SEED+epoch+index*100)
         path = args.folder/f"epoch-{epoch}.pt"
@@ -203,8 +208,10 @@ def fit_new(args, neural):
             tmp.replace(path)
     torch.save(dict(state_dict={key: value.cpu() for key, value in model.state_dict().items()},
                     variant=VARIANT, history_window=64, experiment=args.stage), args.folder/"model.pt")
-    evaluate = observe_against_dcn if args.stage in (SOFTMAX, LAMBDA) else observe
-    evaluate(args, neural, model, val, details, times)
+    if custom_loss or args.stage in (SOFTMAX, LAMBDA):
+        observe_against_dcn(args, neural, model, val, details, times, settings=settings)
+    else:
+        observe(args, neural, model, val, details, times)
 
 
 def observe(args, neural, model, validation, details, times):
@@ -256,7 +263,7 @@ def observe(args, neural, model, validation, details, times):
            holdout_feeds=users.height, peak_cuda_mib=torch.cuda.max_memory_allocated()/2**20, **settings)
 
 
-def observe_against_dcn(args, neural, model, validation, details, times):
+def observe_against_dcn(args, neural, model, validation, details, times, *, settings=None):
     from torch.utils.data import Subset
     from dcn_attention import BASELINE as DCN_BASELINE, score_mix
     from ensemble import Slates
@@ -287,7 +294,8 @@ def observe_against_dcn(args, neural, model, validation, details, times):
         return state["state_dict"]
 
     trials = []
-    for epoch in range(1, ADAPT_EPOCHS+1):
+    epochs = len(times)
+    for epoch in range(1, epochs+1):
         load(epoch)
         predicted = neural.scores(model, batches, "cuda")
         candidate = attach_scores(early, predicted).with_columns(zscore("score").alias("new_gru")).drop("score")
@@ -306,12 +314,13 @@ def observe_against_dcn(args, neural, model, validation, details, times):
                     epoch=challenger["epoch"]), args.folder/"model.pt")
     candidate = scores_into(frame, path, "new_gru")
     contender = score(candidate, challenger["weight"])
-    load(ADAPT_EPOCHS)
-    sixth = pl.read_parquet(path) if challenger["epoch"] == ADAPT_EPOCHS else neural.scores(model, predict_batches, "cuda")
-    plain = pl.read_parquet(args.previous/"val_predictions.parquet")
+    load(epochs)
+    final = pl.read_parquet(path) if challenger["epoch"] == epochs else neural.scores(model, predict_batches, "cuda")
     rows = [metrics(control, "fixed-control"), metrics(contender, f"{args.stage}-in-blend"),
-            metrics(attach_scores(frame, plain), "fresh-pairwise-epoch6"),
-            metrics(attach_scores(frame, sixth), f"{args.stage}-epoch6")]
+            metrics(attach_scores(frame, final), f"{args.stage}-epoch{epochs}")]
+    if epochs == ADAPT_EPOCHS:
+        plain = pl.read_parquet(args.previous/"val_predictions.parquet")
+        rows.append(metrics(attach_scores(frame, plain), "fresh-pairwise-epoch6"))
 
     users = (pl.scan_parquet(str(args.data/"val/impressions/part-*.parquet"))
              .filter(late).select("feed_id", "user_id").sort("feed_id").collect())
@@ -327,8 +336,9 @@ def observe_against_dcn(args, neural, model, validation, details, times):
         merged = item.filter(late).join(segments, on="feed_id", validate="m:1")
         by_positive_count[name] = {key: ndcg(merged.filter(pl.col("single")==single))["ndcg"]
                                    for key, single in (("one", True), ("multiple", False))}
-    settings = dict(mu=LAMBDA_MU, sigma=1., cutoff="full-list") if args.stage == LAMBDA else dict(temperature=1)
-    report(args, rows, train_feeds=SIZE, epochs=ADAPT_EPOCHS, epoch_seconds=times, periods=details,
+    if settings is None:
+        settings = (dict(mu=LAMBDA_MU, sigma=1., cutoff="full-list") if args.stage == LAMBDA else dict(temperature=1))
+    report(args, rows, train_feeds=SIZE, epochs=epochs, epoch_seconds=times, periods=details,
            selected=selected, challenger=challenger, early_trials=trials,
            split1_end=EARLY_SPLIT, holdout_feeds=users.height, holdout_paired_bootstrap=intervals,
            holdout_by_positive_count=by_positive_count, peak_cuda_mib=torch.cuda.max_memory_allocated()/2**20,
