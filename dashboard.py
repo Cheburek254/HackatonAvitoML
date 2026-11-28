@@ -55,6 +55,7 @@ class Dashboard:
         self.watch_label = ""
         self.watch_offset = 0
         self.watch_active = False
+        self.watch_close_when_done = False
         self.result_rows = {}
         self.models, self.completed, self.curve = [], set(), []
         self.gpus = {}
@@ -322,6 +323,7 @@ class Dashboard:
                 self.report_path, self.report_stamp = Path(job["report"]), None
                 self.watch_log, self.watch_status = Path(job["log"]), Path(job["status"])
                 self.watch_label = job.get("label", "")
+                self.watch_close_when_done = job.get("close_when_done", False)
                 self.data.set(job["data"])
                 self.models, self.completed, self.curve = job["models"], set(), []
                 self.budget = job["iterations"], job["epochs"]
@@ -349,6 +351,8 @@ class Dashboard:
                 code = int(self.watch_status.read_text(encoding="utf-8").strip())
                 self.watch_active = False
                 self.finished(code)
+                if code == 0 and self.watch_close_when_done:
+                    self.root.after(15_000, self.close)
         except (OSError, ValueError, KeyError):
             pass
 
