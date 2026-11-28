@@ -1,0 +1,9 @@
+{
+  "code_revision": "e30256c3180590ce72455ddcc85f0620276e33a9",
+  "checkpoints": {
+    "model.pt": {
+      "bytes": 2731183,
+      "sha256": "83a387746a944109d86af49db3739ca67c6ab8d2e52b6c8dc1e4a402dfca50b4"
+    }
+  }
+}
