@@ -25,6 +25,7 @@ STAGES = ("lambda-mu1-200k", "hybrid-pairwise-ce-200k", "dcn-second-period-200k"
           "qsm-distillation-200k", "softmax-temperature-200k", "item-knn-200k", "sorting-loss-benchmark",
           "neural-ndcg-tuned-200k", "diffsort-200k")
 SORTING_STAGES = STAGES[-2:]
+EXTRA_STAGES = ("softmax-gumbel-200k", "xe-ndcg-200k")
 QSM_PARTS = (1, 4, 7, 10, 13, 16, 19)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -161,7 +162,7 @@ def compare_graph(args):
 
 def run_stage(args):
     import torch
-    from gru_remaining import fit_new, ndcg_loss2pp, softmax_ce
+    from gru_remaining import fit_new, gumbel_softmax_ce, ndcg_loss2pp, softmax_ce, xe_ndcg
     from planned_data import TeacherDataset, teacher
     from sorting_losses import benchmark, candidates
 
@@ -206,6 +207,10 @@ def run_stage(args):
         def loss(scores, target, padding):
             return softmax_ce(scores/.7, target, padding)
         settings = dict(temperature=.7)
+    elif args.stage == "softmax-gumbel-200k":
+        loss, settings = gumbel_softmax_ce, dict(gumbel_scale=.1, temperature=1.)
+    elif args.stage == "xe-ndcg-200k":
+        loss, settings = xe_ndcg, dict(gamma="uniform [0, 1)", objective_reference="https://arxiv.org/abs/1911.09798")
     else:
         choices = json.loads((args.output/"sorting-loss-benchmark/report.json").read_text(encoding="utf-8"))
         name = choices["selected_neural_ndcg"] if args.stage.startswith("neural-ndcg") else "diffsort"
@@ -223,12 +228,12 @@ def path_ready(output, part):
             and report_path.is_file() and json.loads(report_path.read_text(encoding="utf-8")).get("complete", False))
 
 
-def team_is_alive(output):
+def process_is_alive(pid_file):
     if sys.platform != "win32":
         return True
     from ctypes import wintypes
 
-    pid = int((output/"team.pid").read_text(encoding="utf-8"))
+    pid = int(pid_file.read_text(encoding="utf-8"))
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.restype = wintypes.HANDLE
     kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -253,7 +258,7 @@ def close_dashboard(watch, relative_to=None):
         ($env:AVITO_DONE_WATCH_REL -and $_.CommandLine.Contains($env:AVITO_DONE_WATCH_REL))) } |
       ForEach-Object {
         $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
-        if ($p -and $p.MainWindowHandle -ne 0) { $null = $p.CloseMainWindow() }
+        if ($p -and $p.MainWindowHandle -ne 0 -and $p.CloseMainWindow()) { $null = $p.WaitForExit(5000) }
       }
     """
     try:
@@ -318,10 +323,7 @@ def queue(args):
         supervise(args)
 
 
-def supervise(args):
-    watch = args.output/"watch.json"
-    atomic_text(args.output/"queue-plan.json", json.dumps(dict(stages=STAGES, qsm_parts=QSM_PARTS,
-                qsm_output=str(args.team_output), report_round=ROUND, revision=args.revision), indent=2))
+def wait_for_qsm(args):
     note(f"Waiting for Kirill's seven QSM parts, AC idle-sleep prevention active={keep_awake()}")
     previous = None
     while True:
@@ -331,17 +333,41 @@ def supervise(args):
             previous = remaining
         if not remaining:
             break
-        if not team_is_alive(args.team_output):
+        if not process_is_alive(args.team_output/"team.pid"):
             raise RuntimeError(f"QSM exited before finishing local parts {remaining}; inspect team.err.log")
         keep_awake()
         sleep(15)
 
+
+def wait_for_queue(previous):
+    status = previous/"training.status"
+    note(f"Waiting for {previous.name} to release the GPU, AC idle-sleep prevention active={keep_awake()}")
+    while not status.is_file():
+        if not process_is_alive(previous/"queue.pid") and not status.is_file():
+            raise RuntimeError(f"{previous.name} exited without a training status; inspect its queue log")
+        keep_awake()
+        sleep(15)
+    note(f"Prior queue released the GPU with status {status.read_text(encoding='utf-8').strip()}")
+
+
+def supervise(args):
+    watch = args.output/"watch.json"
     team_source = args.runs/"v3-robust-worktree"
-    close_dashboard(args.team_output/"watch.json", relative_to=team_source)
+    stages = EXTRA_STAGES if args.after else STAGES
+    dependency = ({"after": str(args.after)} if args.after else
+                  {"qsm_parts": QSM_PARTS, "qsm_output": str(args.team_output)})
+    atomic_text(args.output/"queue-plan.json", json.dumps(dict(stages=stages, report_round=ROUND,
+                revision=args.revision, **dependency), indent=2))
+    if args.after:
+        wait_for_queue(args.after)
+        close_dashboard(args.after/"watch.json")
+    else:
+        wait_for_qsm(args)
+        close_dashboard(args.team_output/"watch.json", relative_to=team_source)
     subprocess.Popen([sys.executable, str(ROOT/"dashboard.py"), "--watch", str(watch)], cwd=ROOT, creationflags=NO_WINDOW)
-    team_reports_ready = False
+    team_reports_ready = bool(args.after)
     pending, failures, skipped = [], [], []
-    for name in STAGES:
+    for name in stages:
         folder = args.output/name
         folder.mkdir(exist_ok=True)
         log, status, result = (folder/file for file in ("train.log", "run.status", "report.json"))
@@ -400,14 +426,17 @@ def supervise(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("queue", *STAGES))
+    parser.add_argument("stage", choices=("queue", *STAGES, *EXTRA_STAGES))
     parser.add_argument("--data", required=True, type=lambda raw: Path(raw).resolve())
     parser.add_argument("--output", required=True, type=lambda raw: Path(raw).resolve())
     parser.add_argument("--runs", default=ROOT/"runs/avito-real", type=lambda raw: Path(raw).resolve())
     parser.add_argument("--team-output", default=ROOT/"runs/v3-qsm-full", type=lambda raw: Path(raw).resolve())
+    parser.add_argument("--after", type=lambda raw: Path(raw).resolve(), help="Append the extra losses after this queue")
     parser.add_argument("--gpu", default="0")
     parser.add_argument("--revision", default="HEAD")
     args = parser.parse_args()
+    if args.after and (args.stage != "queue" or args.after == args.output):
+        parser.error("--after requires queue mode and a different output directory")
     args.previous = args.runs/"v4-next-200k/adapt"
     args.prior = args.runs/"local-hypotheses-200k"
     args.reference = args.runs/"valishinqa-v4-repro"

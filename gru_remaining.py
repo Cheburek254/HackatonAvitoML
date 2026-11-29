@@ -38,6 +38,21 @@ def softmax_ce(scores, target, padding):
     return (-(labels*log_scores).sum(1)/mass.clamp_min(1)).sum()/(mass > 0).sum().clamp_min(1)
 
 
+def gumbel_softmax_ce(scores, target, padding, scale=.1):
+    draws = torch.empty_like(scores).exponential_()
+    noise = -draws.clamp_min(torch.finfo(scores.dtype).tiny).log()
+    return softmax_ce(scores + scale*noise, target, padding)
+
+
+def xe_ndcg(scores, target, padding):
+    """Cross-entropy against the normalized stochastic gains from Bruch (2019)."""
+    mass = (torch.exp2(target) - torch.rand_like(scores)).masked_fill(padding, 0)
+    probabilities = mass / mass.sum(1, keepdim=True).clamp_min(torch.finfo(scores.dtype).tiny)
+    log_scores = scores.masked_fill(padding, -1e9).log_softmax(1).masked_fill(padding, 0)
+    active = (~padding).sum(1) > 1
+    return (-(probabilities*log_scores).sum(1)*active).sum()/active.sum().clamp_min(1)
+
+
 def ndcg_loss2pp(scores, target, padding, mu=LAMBDA_MU):
     """LambdaLoss Eq. 19 with full-list discounts and per-feed pair averaging."""
     ranks = scores.detach().masked_fill(padding, -torch.inf).argsort(dim=1, descending=True).argsort(dim=1)
