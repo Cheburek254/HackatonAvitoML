@@ -143,8 +143,8 @@ def snapshot(files, history, known, path):
                  .unique(["item_id", "user_id"], keep="first"))
         if not edges.height:
             continue
-        users = edges["feed_id"].unique()
-        vectors = rows.filter(pl.col("feed_id").is_in(users.implode())).select("feed_id", "user_embedding")
+        users = edges.select("feed_id").unique()
+        vectors = rows.select("feed_id", "user_embedding").join(users, on="feed_id", how="semi")
         matrix = tensor_vectors(vectors["user_embedding"].list.to_array(128).to_numpy())
         embeddings.append(vectors.select("feed_id").with_columns(pl.Series("vector", matrix)))
         parts.append(edges)
