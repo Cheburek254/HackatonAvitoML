@@ -31,6 +31,7 @@ GRAPH_STAGES = ("graph-slate-diagnostics", "full-qsm-blend", "graph-history-200k
 BLEND_STAGE = "joint-blend-weights-27"
 DCN_DIAGNOSTICS = "dcn-slate-diagnostics"
 DCN_LENGTH_RULE = "dcn-length-rule"
+DCN_RESERVE = "dcn-length-reserve"
 QSM_PARTS = (1, 4, 7, 10, 13, 16, 19)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -207,6 +208,11 @@ def compare_graph(args):
 
 
 def run_stage(args):
+    if args.stage == DCN_RESERVE:
+        from dcn_reserve import run
+
+        run(args)
+        return
     if args.stage == DCN_LENGTH_RULE:
         from dcn_diagnostics import length_rule
 
@@ -516,7 +522,7 @@ def supervise(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("queue", *STAGES, *EXTRA_STAGES, *GRAPH_STAGES, BLEND_STAGE,
-                                          DCN_DIAGNOSTICS, DCN_LENGTH_RULE))
+                                          DCN_DIAGNOSTICS, DCN_LENGTH_RULE, DCN_RESERVE))
     parser.add_argument("--data", required=True, type=lambda raw: Path(raw).resolve())
     parser.add_argument("--output", required=True, type=lambda raw: Path(raw).resolve())
     parser.add_argument("--runs", default=ROOT/"runs/avito-real", type=lambda raw: Path(raw).resolve())
