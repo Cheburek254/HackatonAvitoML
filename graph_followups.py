@@ -353,7 +353,101 @@ def qsm_graph(args):
            **settings)
 
 
+def gated_scores(control, scores):
+    weight, minimum = .025, 5
+    data = graph_signal(control, scores).join(scores.select(*KEYS, "neighbors"), on=KEYS, validate="1:1")
+    eligible = pl.col("supported").sum().over("feed_id") >= minimum
+    mixed = graph_mix(data, weight, shrink=True)
+    gated = mixed.with_columns(pl.when(eligible).then(pl.col("score")).otherwise(pl.col("baseline")).alias("score"))
+    return (mixed, gated), gated.filter(eligible)["feed_id"].n_unique()
+
+
+def reserve_qsm(args, files, reserve, cutoff):
+    from catboost import CatBoostRanker
+
+    sys.path.insert(0, str(args.v4_code))
+    import ranker
+
+    if not ranker.__file__.startswith(str(args.v4_code)):
+        raise RuntimeError("Expected the pinned V4 ranker")
+    features = ranker.VARIANTS["din-events-v3-qsm"]
+    columns = list(dict.fromkeys([*KEYS, "timestamp", "user_id", "target", "pos", "user_embedding",
+                *ranker.CANDIDATE_COLUMNS, *ranker.HISTORY_COLUMNS, "history__event_type", "history__event_source"]))
+    source = args.output/"qsm-graph-200k"
+    reference = json.loads((source/"report.json").read_text(encoding="utf-8"))
+    if reference["snapshot_cutoff"] != cutoff or reference["reserved_timestamps"] != [
+            reserve["timestamp"].min(), reserve["timestamp"].max()]:
+        raise ValueError("Saved QSM used a different temporal split")
+    model = CatBoostRanker().load_model(str(source/"qsm-control.cbm"))
+    frames = list(matching_batches(files, columns, reserve))
+    items = pl.concat([rows.select("item_id") for rows in frames])
+    stats, count = historic_stats(files, items, cutoff)
+    if count != reference["earlier_stats_feeds"]:
+        raise ValueError("QSM training history size differs from the original experiment")
+    stats = (stats[0], stats[1], stats[2], stats[3], stats[-1])
+    embeddings = ranker.open_embeddings(args.data/"train")
+    blocks = []
+    completed = 0
+    for group in frames:
+        for rows in group.iter_slices(512):
+            candidates = ranker.expand_batch(rows, embeddings, True, features, reference=None,
+                                             global_stats=stats, is_train=False)
+            blocks.append(candidates.select(*KEYS, "target").with_columns(
+                          ranker.score_batch(model, candidates, 6, "cpu")["score"]))
+        completed += group.height
+        note(f"QSM reserve predictions {completed:,}/{reserve.height:,} feeds")
+    scored = pl.concat(blocks)
+    expected = reference["holdout_reserve"]["qsm-control"]["ndcg"]
+    if completed != reserve.height or abs(ndcg(scored)["ndcg"] - expected) > 1e-8:
+        raise ValueError("QSM reserve predictions did not reproduce the saved metric")
+    users = pl.concat([rows.select("feed_id", "user_id") for rows in frames]).sort("feed_id")
+    return scored.with_columns(zscore("score").alias("score")), users
+
+
+def graph_gate(args):
+    import torch
+    from ensemble import Slates
+
+    torch.set_num_threads(4)
+    source = args.output/"graph-history-200k"
+    history_report = json.loads((source/"report.json").read_text(encoding="utf-8"))
+    files, fitting, reserve, _, cutoff = temporal_selection(args)
+    if (history_report["snapshot_cutoff"] != cutoff or history_report["fit_timestamps"] != [
+            fitting["timestamp"].min(), fitting["timestamp"].max()] or history_report["reserved_timestamps"] != [
+            reserve["timestamp"].min(), reserve["timestamp"].max()]):
+        raise ValueError("Saved graph used a different temporal split")
+    reference, users = reserve_qsm(args, files, reserve, cutoff)
+    from pair_blend import paired_interval
+
+    names = ("control", "graph-fixed", "graph-five-plus")
+    _, control = context(args)
+    blend_runs, val_gated = gated_scores(control, pl.read_parquet(source/"graph-1000k-val.parquet"))
+    rows = [metrics(frame, name) for name, frame in zip(names, (control, *blend_runs), strict=True)]
+    early = {name: [ndcg(frame.filter(split))["ndcg"] for split in (EARLY, CONFIRM)]
+             for name, frame in zip(names, (control, *blend_runs), strict=True)}
+    interval = {name: paired_delta(args, control, frame) for name, frame in zip(names[1:], blend_runs, strict=True)}
+
+    reserve_scores = pl.read_parquet(source/"graph-1000k-reserve.parquet")
+    reserve_runs, reserve_gated = gated_scores(reference, reserve_scores)
+    reserve_metrics = {name: ndcg(data) for name, data in zip(names, (reference, *reserve_runs), strict=True)}
+    data = reference
+    for name, frame in zip(names[1:], reserve_runs, strict=True):
+        data = attach_scores(data.rename({"score": "qsm_score"}), frame).rename({"score": name, "qsm_score": "score"})
+    slate = Slates(data, "cpu")
+    if not np.array_equal(users["feed_id"].to_numpy(), slate.frame["feed_id"].unique(maintain_order=True).to_numpy()):
+        raise ValueError("Reserve metrics use different feed IDs from the bootstrap")
+    base = slate.per_feed_ndcg(slate.pack("score")).numpy().astype(np.float64)
+    reserve_interval = {name: paired_interval(
+        slate.per_feed_ndcg(slate.pack(name)).numpy().astype(np.float64)-base, users["user_id"].to_numpy())
+        for name in names[1:]}
+    report(args, rows, train_feeds=SIZE, graph_history_feeds=GRAPH_SOURCES, graph_weight=.025,
+           minimum_supported_candidates=5, single_neighbor_multiplier=.5, val_gated_feeds=val_gated,
+           early_ndcg=early, holdout_paired_bootstrap=interval, reserve_qsm_proxy=reserve_metrics,
+           reserve_paired_bootstrap=reserve_interval, reserve_feeds=reserve.height, reserve_gated_feeds=reserve_gated,
+           reserve_timestamps=[reserve["timestamp"].min(), reserve["timestamp"].max()])
+
+
 def run(args):
     tasks = {"graph-slate-diagnostics": diagnostics, "full-qsm-blend": full_qsm,
-             "graph-history-200k": graph_history, "qsm-graph-200k": qsm_graph}
+             "graph-history-200k": graph_history, "qsm-graph-200k": qsm_graph, "graph-gate-reserve": graph_gate}
     tasks[args.stage](args)

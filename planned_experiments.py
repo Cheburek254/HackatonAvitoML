@@ -26,7 +26,7 @@ STAGES = ("lambda-mu1-200k", "hybrid-pairwise-ce-200k", "dcn-second-period-200k"
           "neural-ndcg-tuned-200k", "diffsort-200k")
 SORTING_STAGES = STAGES[-2:]
 EXTRA_STAGES = ("softmax-gumbel-200k", "xe-ndcg-200k")
-GRAPH_STAGES = ("graph-slate-diagnostics", "full-qsm-blend", "graph-history-200k", "qsm-graph-200k")
+GRAPH_STAGES = ("graph-slate-diagnostics", "full-qsm-blend", "graph-history-200k", "qsm-graph-200k", "graph-gate-reserve")
 QSM_PARTS = (1, 4, 7, 10, 13, 16, 19)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -312,6 +312,7 @@ def publish_pending(args, pending):
         instructions = folder/"REPRODUCE.md"
         prerequisites = (" Подтянуть объединённые прогнозы v3-qsm-full для full-qsm-blend. "
                          "Для qsm-graph-200k сначала выполнить graph-history-200k в том же каталоге. "
+                         "Для graph-gate-reserve нужны результаты graph-history-200k и qsm-graph-200k из того же каталога. "
                          "Графовые профили и промежуточные прогнозы пересобираются из исходного датасета."
                          if name in GRAPH_STAGES else "")
         atomic_text(instructions, f"# {name}\n\nНужны рабочая копия V4 b47fdcb, локальные артефакты V4, "
@@ -390,7 +391,7 @@ def supervise(args):
         folder = args.output/name
         folder.mkdir(exist_ok=True)
         log, status, result = (folder/file for file in ("train.log", "run.status", "report.json"))
-        gpu_stages = GRAPH_STAGES[2:]
+        gpu_stages = GRAPH_STAGES[2:4]
         if args.graph_queue and name == gpu_stages[0] and any(
                 not (args.output/stage/"report.json").is_file() for stage in gpu_stages):
             wait_for_queue(args.after)
@@ -412,7 +413,7 @@ def supervise(args):
                 label = "din-events-v3-qsm" if name == GRAPH_STAGES[3] else "edg4rec"
                 epochs = 1
             iterations = {"item-knn-200k": 200, GRAPH_STAGES[2]: 200, GRAPH_STAGES[3]: 800}.get(name, 1)
-            if not args.graph_queue or name in GRAPH_STAGES[2:]:
+            if not args.graph_queue or name in gpu_stages:
                 atomic_text(watch, json.dumps(dict(report=str(result), log=str(log), status=str(status), data=str(args.data),
                             models=[label], iterations=iterations, epochs=epochs, label=name)))
             command = [sys.executable, "-u", "-X", "utf8", str(Path(__file__).resolve()), name, "--data", str(args.data),
