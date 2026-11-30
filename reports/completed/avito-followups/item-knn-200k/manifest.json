@@ -1,0 +1,9 @@
+{
+  "code_revision": "30211a2048146b2db303f770a7699bdd36fb4807",
+  "checkpoints": {
+    "model.cbm": {
+      "bytes": 73472,
+      "sha256": "ea3c5e4b625ab41b0e7df4126f14fb4817dcd71a8a1967914831a74a7576bdea"
+    }
+  }
+}
