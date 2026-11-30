@@ -76,7 +76,7 @@ def benchmark(args):
         width = max(length, sampled["length"].max())
         predictions = torch.zeros((len(sampled), width), device="cuda")
         relevance = torch.zeros_like(predictions)
-        lengths = torch.as_tensor(sampled["length"].to_numpy().copy(), device="cuda")
+        lengths = torch.as_tensor(sampled["length"].cast(pl.Int64).to_numpy().copy(), device="cuda")
         padding = torch.arange(width, device="cuda")[None, :] >= lengths[:, None]
         for i, (values, targets) in enumerate(sampled.select("score", "target").iter_rows()):
             predictions[i, :len(values)] = torch.tensor(values, device="cuda")

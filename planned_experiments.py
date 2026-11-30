@@ -295,6 +295,10 @@ def publish_pending(args, pending):
 
     for name in tuple(pending):
         folder = args.output/name
+        receipt = folder/"published.status"
+        if receipt.is_file():
+            pending.remove(name)
+            continue
         result = folder/"report.json"
         checkpoints = [file for file in ("model.pt", "model.cbm", "teacher.cbm") if (folder/file).is_file()]
         instructions = folder/"REPRODUCE.md"
@@ -310,7 +314,7 @@ def publish_pending(args, pending):
             break
         else:
             pending.remove(name)
-            atomic_text(folder/"published.status", "0")
+            atomic_text(receipt, "0")
 
 
 def queue(args):
@@ -320,6 +324,8 @@ def queue(args):
     with lock:
         if sys.platform == "win32":
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        (args.output/"training.status").unlink(missing_ok=True)
+        (args.output/"queue-result.json").unlink(missing_ok=True)
         supervise(args)
 
 
