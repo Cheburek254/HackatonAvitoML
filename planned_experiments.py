@@ -29,6 +29,7 @@ SORTING_STAGES = STAGES[-2:]
 EXTRA_STAGES = ("softmax-gumbel-200k", "xe-ndcg-200k")
 GRAPH_STAGES = ("graph-slate-diagnostics", "full-qsm-blend", "graph-history-200k", "qsm-graph-200k", "graph-gate-reserve")
 BLEND_STAGE = "joint-blend-weights-27"
+DCN_DIAGNOSTICS = "dcn-slate-diagnostics"
 QSM_PARTS = (1, 4, 7, 10, 13, 16, 19)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -205,6 +206,11 @@ def compare_graph(args):
 
 
 def run_stage(args):
+    if args.stage == DCN_DIAGNOSTICS:
+        from dcn_diagnostics import run
+
+        run(args)
+        return
     if args.stage == BLEND_STAGE:
         joint_blend_weights(args)
         return
@@ -503,7 +509,7 @@ def supervise(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("queue", *STAGES, *EXTRA_STAGES, *GRAPH_STAGES, BLEND_STAGE))
+    parser.add_argument("stage", choices=("queue", *STAGES, *EXTRA_STAGES, *GRAPH_STAGES, BLEND_STAGE, DCN_DIAGNOSTICS))
     parser.add_argument("--data", required=True, type=lambda raw: Path(raw).resolve())
     parser.add_argument("--output", required=True, type=lambda raw: Path(raw).resolve())
     parser.add_argument("--runs", default=ROOT/"runs/avito-real", type=lambda raw: Path(raw).resolve())
