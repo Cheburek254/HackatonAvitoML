@@ -100,9 +100,12 @@ class TemporalProfiles:
             if valid.any():
                 history[row] = np.exp2(-np.arange(len(index), dtype=np.float32)[valid] / 8) @ tensor_vectors(embeddings[index[valid]])
         history /= np.maximum(np.linalg.norm(history, axis=1, keepdims=True), 1e-6)
-        index = np.searchsorted(self.items, frame["item_id"].explode().to_numpy())
-        neighbors = self.counts[index]
+        ids = frame["item_id"].explode().to_numpy()
+        index = np.searchsorted(self.items, ids).clip(max=len(self.items) - 1)
+        known = self.items[index] == ids
+        neighbors = np.where(known, self.counts[index], 0)
         profiles = self.sums[index]
+        profiles[~known] = 0
         strength = np.linalg.norm(profiles, axis=1)
         profiles /= np.maximum(strength[:, None], 1e-6)
         owner = np.repeat(np.arange(len(frame)), counts)

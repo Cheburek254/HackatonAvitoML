@@ -26,6 +26,7 @@ STAGES = ("lambda-mu1-200k", "hybrid-pairwise-ce-200k", "dcn-second-period-200k"
           "neural-ndcg-tuned-200k", "diffsort-200k")
 SORTING_STAGES = STAGES[-2:]
 EXTRA_STAGES = ("softmax-gumbel-200k", "xe-ndcg-200k")
+GRAPH_STAGES = ("graph-slate-diagnostics", "full-qsm-blend", "graph-history-200k", "qsm-graph-200k")
 QSM_PARTS = (1, 4, 7, 10, 13, 16, 19)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -161,6 +162,11 @@ def compare_graph(args):
 
 
 def run_stage(args):
+    if args.stage in GRAPH_STAGES:
+        from graph_followups import run
+
+        run(args)
+        return
     import torch
     from gru_remaining import fit_new, gumbel_softmax_ce, ndcg_loss2pp, softmax_ce, xe_ndcg
     from planned_data import TeacherDataset, teacher
@@ -300,10 +306,16 @@ def publish_pending(args, pending):
             pending.remove(name)
             continue
         result = folder/"report.json"
-        checkpoints = [file for file in ("model.pt", "model.cbm", "teacher.cbm") if (folder/file).is_file()]
+        checkpoints = [file.name for file in sorted(folder.glob("*.cbm"))]
+        if (folder/"model.pt").is_file():
+            checkpoints.append("model.pt")
         instructions = folder/"REPRODUCE.md"
+        prerequisites = (" Подтянуть объединённые прогнозы v3-qsm-full для full-qsm-blend. "
+                         "Для qsm-graph-200k сначала выполнить graph-history-200k в том же каталоге. "
+                         "Графовые профили и промежуточные прогнозы пересобираются из исходного датасета."
+                         if name in GRAPH_STAGES else "")
         atomic_text(instructions, f"# {name}\n\nНужны рабочая копия V4 b47fdcb, локальные артефакты V4, "
-                    "robust, двух частей XL и обычного DCN-V2.\n\n"
+                    f"robust, двух частей XL и обычного DCN-V2.{prerequisites}\n\n"
                     f"```powershell\n.\\.venv\\Scripts\\python.exe planned_experiments.py {name} "
                     f"--data C:/study/AvitoData/competition --output runs/avito-real/{args.output.name} --gpu 0\n```\n\n"
                     "```json\n"+result.read_text(encoding="utf-8")+"\n```\n")
@@ -359,24 +371,31 @@ def wait_for_queue(previous):
 def supervise(args):
     watch = args.output/"watch.json"
     team_source = args.runs/"v3-robust-worktree"
-    stages = EXTRA_STAGES if args.after else STAGES
+    stages = GRAPH_STAGES if args.graph_queue else EXTRA_STAGES if args.after else STAGES
     dependency = ({"after": str(args.after)} if args.after else
                   {"qsm_parts": QSM_PARTS, "qsm_output": str(args.team_output)})
     atomic_text(args.output/"queue-plan.json", json.dumps(dict(stages=stages, report_round=ROUND,
                 revision=args.revision, **dependency), indent=2))
-    if args.after:
-        wait_for_queue(args.after)
-        close_dashboard(args.after/"watch.json")
-    else:
-        wait_for_qsm(args)
-        close_dashboard(args.team_output/"watch.json", relative_to=team_source)
-    subprocess.Popen([sys.executable, str(ROOT/"dashboard.py"), "--watch", str(watch)], cwd=ROOT, creationflags=NO_WINDOW)
+    if not args.graph_queue:
+        if args.after:
+            wait_for_queue(args.after)
+            close_dashboard(args.after/"watch.json")
+        else:
+            wait_for_qsm(args)
+            close_dashboard(args.team_output/"watch.json", relative_to=team_source)
+        subprocess.Popen([sys.executable, str(ROOT/"dashboard.py"), "--watch", str(watch)], cwd=ROOT, creationflags=NO_WINDOW)
     team_reports_ready = bool(args.after)
     pending, failures, skipped = [], [], []
     for name in stages:
         folder = args.output/name
         folder.mkdir(exist_ok=True)
         log, status, result = (folder/file for file in ("train.log", "run.status", "report.json"))
+        gpu_stages = GRAPH_STAGES[2:]
+        if args.graph_queue and name == gpu_stages[0] and any(
+                not (args.output/stage/"report.json").is_file() for stage in gpu_stages):
+            wait_for_queue(args.after)
+            close_dashboard(args.after/"watch.json")
+            subprocess.Popen([sys.executable, str(ROOT/"dashboard.py"), "--watch", str(watch)], cwd=ROOT, creationflags=NO_WINDOW)
         if name in SORTING_STAGES and not result.is_file():
             bench = args.output/"sorting-loss-benchmark/report.json"
             choices = json.loads(bench.read_text(encoding="utf-8")) if bench.is_file() else {}
@@ -389,10 +408,15 @@ def supervise(args):
             status.unlink(missing_ok=True)
             epochs = 2 if name == STAGES[0] else 5 if name.startswith("dcn-") else 6
             label = "dcn-v2" if name.startswith("dcn-") else VARIANT
-            atomic_text(watch, json.dumps(dict(report=str(result), log=str(log), status=str(status), data=str(args.data),
-                        models=[label], iterations=200 if name == "item-knn-200k" else 1, epochs=epochs, label=name)))
+            if name in GRAPH_STAGES:
+                label = "din-events-v3-qsm" if name == GRAPH_STAGES[3] else "edg4rec"
+                epochs = 1
+            iterations = {"item-knn-200k": 200, GRAPH_STAGES[2]: 200, GRAPH_STAGES[3]: 800}.get(name, 1)
+            if not args.graph_queue or name in GRAPH_STAGES[2:]:
+                atomic_text(watch, json.dumps(dict(report=str(result), log=str(log), status=str(status), data=str(args.data),
+                            models=[label], iterations=iterations, epochs=epochs, label=name)))
             command = [sys.executable, "-u", "-X", "utf8", str(Path(__file__).resolve()), name, "--data", str(args.data),
-                       "--output", str(args.output), "--runs", str(args.runs), "--gpu", args.gpu]
+                       "--output", str(args.output), "--runs", str(args.runs), "--team-output", str(args.team_output), "--gpu", args.gpu]
             start = perf_counter()
             note(f"Starting {name}")
             with log.open("ab") as stream, subprocess.Popen(command, cwd=ROOT, stdout=stream,
@@ -432,17 +456,20 @@ def supervise(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("queue", *STAGES, *EXTRA_STAGES))
+    parser.add_argument("stage", choices=("queue", *STAGES, *EXTRA_STAGES, *GRAPH_STAGES))
     parser.add_argument("--data", required=True, type=lambda raw: Path(raw).resolve())
     parser.add_argument("--output", required=True, type=lambda raw: Path(raw).resolve())
     parser.add_argument("--runs", default=ROOT/"runs/avito-real", type=lambda raw: Path(raw).resolve())
     parser.add_argument("--team-output", default=ROOT/"runs/v3-qsm-full", type=lambda raw: Path(raw).resolve())
     parser.add_argument("--after", type=lambda raw: Path(raw).resolve(), help="Append the extra losses after this queue")
+    parser.add_argument("--graph-queue", action="store_true", help="Run the graph and QSM experiments, waiting for --after before GPU training")
     parser.add_argument("--gpu", default="0")
     parser.add_argument("--revision", default="HEAD")
     args = parser.parse_args()
     if args.after and (args.stage != "queue" or args.after == args.output):
         parser.error("--after requires queue mode and a different output directory")
+    if args.graph_queue and not args.after:
+        parser.error("--graph-queue requires --after")
     args.previous = args.runs/"v4-next-200k/adapt"
     args.prior = args.runs/"local-hypotheses-200k"
     args.reference = args.runs/"valishinqa-v4-repro"
