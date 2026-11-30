@@ -3,6 +3,7 @@
 import argparse
 import ctypes
 from functools import partial
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ import polars as pl
 from evaluation import attach_scores, ndcg, zscore
 from local_hypotheses import CONFIRM, EARLY, blend, metrics, report, xl_pair_signals
 from training_queue import ROOT, atomic_text, keep_awake, note
-from v4_followup import LATE_SPLIT, SEED, SIZE, VARIANT, adaptation_data, init_neural, scores_into, write_scores
+from v4_followup import EARLY_SPLIT, LATE_SPLIT, SEED, SIZE, VARIANT, adaptation_data, init_neural, scores_into, write_scores
 
 
 ROUND = "avito-followups"
@@ -27,6 +28,7 @@ STAGES = ("lambda-mu1-200k", "hybrid-pairwise-ce-200k", "dcn-second-period-200k"
 SORTING_STAGES = STAGES[-2:]
 EXTRA_STAGES = ("softmax-gumbel-200k", "xe-ndcg-200k")
 GRAPH_STAGES = ("graph-slate-diagnostics", "full-qsm-blend", "graph-history-200k", "qsm-graph-200k", "graph-gate-reserve")
+BLEND_STAGE = "joint-blend-weights-27"
 QSM_PARTS = (1, 4, 7, 10, 13, 16, 19)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -66,6 +68,47 @@ def trials_for(data, mix, reference, weights, **settings):
         gain = min(x-y for x, y in zip(values, reference, strict=True))
         trials.append(dict(weight=weight, early_ndcg=values, min_gain=gain, **settings))
     return trials
+
+
+def joint_blend_weights(args):
+    import torch
+
+    torch.set_num_threads(4)
+    start = perf_counter()
+    frame, control = context(args)
+    anchor = (.15, .15, 0.)
+    early_fit, early_confirm = (frame.filter(mask) for mask in (EARLY, CONFIRM))
+
+    def mix(data, dcn, robust, gru_delta):
+        v4 = (pl.col("v4") + gru_delta*(pl.col("gru_with_xl") - pl.col("qsm"))).cast(pl.Float32)
+        data = data.with_columns(v4.alias("joint_v4"))
+        intermediate = ((1-robust)*zscore("joint_v4") + robust*pl.col("rob")).cast(pl.Float32)
+        data = data.with_columns(intermediate.alias("joint_control"))
+        return data.with_columns(((1-dcn)*zscore("joint_control") + dcn*pl.col("baseline_dcn")).alias("score"))
+
+    rebuilt = mix(frame, *anchor)
+    if not np.array_equal(rebuilt["score"].to_numpy(), control["score"].to_numpy()):
+        raise ValueError("Joint weight grid did not reproduce the control scores")
+
+    weights = (.10, .15, .20)
+    trials = []
+    for dcn, robust, gru_delta in product(weights, weights, (-.05, 0., .05)):
+        parameters = (dcn, robust, gru_delta)
+        fit = ndcg(mix(early_fit, *parameters))["ndcg"]
+        trials.append(dict(dcn=dcn, robust=robust, gru_delta=gru_delta, early_fit=fit))
+    baseline_trial = next(row for row in trials if (row["dcn"], row["robust"], row["gru_delta"]) == anchor)
+    winner = max(trials, key=lambda row: (row["early_fit"], row is baseline_trial))
+    final = mix(frame, winner["dcn"], winner["robust"], winner["gru_delta"])
+    early_reference = ndcg(mix(early_confirm, *anchor))["ndcg"]
+    early_result = ndcg(final.filter(CONFIRM))["ndcg"]
+    report(args, [metrics(control, "fixed-control"), metrics(final, BLEND_STAGE)], trials=trials,
+           selection=dict(early_fit_feeds=early_fit["feed_id"].n_unique(), early_confirm_feeds=early_confirm["feed_id"].n_unique(),
+                          cutoffs=[EARLY_SPLIT, LATE_SPLIT], winner=winner, baseline_early_fit=baseline_trial["early_fit"],
+                          winner_early_confirm=early_result, baseline_early_confirm=early_reference,
+                          confirmed=bool(early_result > early_reference)),
+           holdout_feeds=control.filter(pl.col("timestamp") >= LATE_SPLIT)["feed_id"].n_unique(),
+           holdout_paired_bootstrap=paired_delta(args, control, final), seconds=round(perf_counter()-start, 2))
+    note(f"Evaluated {len(trials)} recipes. Early-fit winner={winner}, confirmation gain={early_result-early_reference:+.8f}")
 
 
 def dcn_second(args, neural, torch):
@@ -162,6 +205,9 @@ def compare_graph(args):
 
 
 def run_stage(args):
+    if args.stage == BLEND_STAGE:
+        joint_blend_weights(args)
+        return
     if args.stage in GRAPH_STAGES:
         from graph_followups import run
 
@@ -457,7 +503,7 @@ def supervise(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("queue", *STAGES, *EXTRA_STAGES, *GRAPH_STAGES))
+    parser.add_argument("stage", choices=("queue", *STAGES, *EXTRA_STAGES, *GRAPH_STAGES, BLEND_STAGE))
     parser.add_argument("--data", required=True, type=lambda raw: Path(raw).resolve())
     parser.add_argument("--output", required=True, type=lambda raw: Path(raw).resolve())
     parser.add_argument("--runs", default=ROOT/"runs/avito-real", type=lambda raw: Path(raw).resolve())
