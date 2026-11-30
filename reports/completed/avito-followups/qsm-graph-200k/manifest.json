@@ -1,0 +1,13 @@
+{
+  "code_revision": "e611728b8e660ba61f95f54335c7a8ac64e1aa35",
+  "checkpoints": {
+    "qsm-control.cbm": {
+      "bytes": 1869340,
+      "sha256": "4bfc758f24024cdde5812a5eb9d21a73a2f3aadc1b4d4c6a004b483e54512430"
+    },
+    "qsm-graph.cbm": {
+      "bytes": 1866276,
+      "sha256": "e1e3ec954fe8ee805aae66babaf72cccc7d1161d11633ec45dc2d43f445d5b0a"
+    }
+  }
+}
