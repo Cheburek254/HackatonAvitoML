@@ -335,7 +335,8 @@ def qsm_graph(args):
                 for batch in part.iter_slices(512):
                     scored = features(batch, embeddings)
                     scores = ranker.score_batch(model, scored, 8, "gpu")
-                    blocks.append(scored.select(*KEYS, "timestamp", "target").with_columns(scores["score"]))
+                    blocks.append(scored.select(*KEYS, "timestamp", "target", "history_length")
+                                  .with_columns(scores["score"]))
             scored = pl.concat(blocks)
             if fold == "val":
                 path = args.folder/f"{mode}-val.parquet"
