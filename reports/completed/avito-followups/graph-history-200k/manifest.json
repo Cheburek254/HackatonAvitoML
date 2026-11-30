@@ -1,0 +1,13 @@
+{
+  "code_revision": "244637bf2d0dda1f9a77db05ea58f522c32f2fd6",
+  "checkpoints": {
+    "graph-1000k.cbm": {
+      "bytes": 73688,
+      "sha256": "0e1fdc513cb6863319eb12999f45f8fbb36931a6d314581b31eafe0e25566796"
+    },
+    "graph-200k.cbm": {
+      "bytes": 73576,
+      "sha256": "4e89c47cba502b10bbcdda855aaeaa8c4e733a31ef291f87fb2bb6578d975cd3"
+    }
+  }
+}
